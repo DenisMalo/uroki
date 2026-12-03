@@ -31,6 +31,12 @@ public class ScheduleWidget extends AppWidgetProvider {
     }
 
     @Override
+    public void onAppWidgetOptionsChanged(Context ctx, AppWidgetManager mgr, int id, android.os.Bundle opts) {
+        // размер виджета изменили — перерисовать в нужном варианте
+        WidgetUpdater.updateAll(ctx);
+    }
+
+    @Override
     public void onDisabled(Context ctx) {
         WidgetUpdater.cancel(ctx);
     }

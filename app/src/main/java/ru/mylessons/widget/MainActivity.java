@@ -2,6 +2,7 @@ package ru.mylessons.widget;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.os.Bundle;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -15,6 +16,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -38,6 +40,12 @@ public class MainActivity extends Activity {
     private LocalDate date;
     private int base = 1;
     private boolean saved;
+
+    /** Режим «Недельное расписание»: правим шаблон дня недели, а не конкретную дату. */
+    private boolean weekMode;
+    private int weekday = 1;          // 1 = пн … 7 = вс
+    private boolean isOverride;       // на эту дату есть своё изменение
+    private boolean hasWeekly;        // на этот день недели задано недельное
 
     private LessonAdapter adapter;
     private ItemTouchHelper touchHelper;
@@ -90,42 +98,96 @@ public class MainActivity extends Activity {
         });
         touchHelper.attachToRecyclerView(list);
 
-        findViewById(R.id.prev).setOnClickListener(v -> load(date.minusDays(1)));
-        findViewById(R.id.next).setOnClickListener(v -> load(date.plusDays(1)));
-        saveBtn.setOnClickListener(v -> persist());
+        weekMode = getIntent().getBooleanExtra("week", false);
+        date = LocalDate.now();
+        weekday = date.getDayOfWeek().getValue();
+        if (weekMode) {
+            ((TextView) findViewById(R.id.screenTitle)).setText("Неделя");
+            findViewById(R.id.week).setVisibility(View.GONE);
+            findViewById(R.id.look).setVisibility(View.GONE);
+        }
+        findViewById(R.id.week).setOnClickListener(v ->
+                startActivity(new Intent(this, MainActivity.class).putExtra("week", true)));
+        findViewById(R.id.look).setOnClickListener(v -> lookDialog());
+
+        findViewById(R.id.prev).setOnClickListener(v -> shift(-1));
+        findViewById(R.id.next).setOnClickListener(v -> shift(1));
+        saveBtn.setOnClickListener(v -> {
+            if (!saved) {
+                persist();
+            } else if (isOverride) {
+                // вернуть недельное расписание на этот день
+                Store.clearOverride(this, date);
+                reload();
+                WidgetUpdater.updateAll(this);
+            }
+        });
         findViewById(R.id.add).setOnClickListener(v -> editDialog(-1));
         findViewById(R.id.paste).setOnClickListener(v -> pasteDialog());
         findViewById(R.id.bells).setOnClickListener(v -> bellsDialog());
-
-        date = LocalDate.now();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        load(date);
+        reload();
         WidgetUpdater.updateAll(this);
     }
 
-    private void load(LocalDate d) {
-        date = d;
-        bells = Store.getBells(this, d);
-        base = Store.firstNumber(this, d);
+    private void shift(int delta) {
+        if (weekMode) {
+            weekday = ((weekday - 1 + delta) % 7 + 7) % 7 + 1;
+        } else {
+            date = date.plusDays(delta);
+        }
+        reload();
+    }
+
+    private void reload() {
+        int dow = weekMode ? weekday : date.getDayOfWeek().getValue();
+        bells = Store.parseBells(Store.getBellsText(this, dow));
+        base = Store.hasZero(this, dow) ? 0 : 1;
         items.clear();
-        List<Lesson> s = Store.getSchedule(this, d);
-        if (s != null) {
-            items.addAll(s);
+
+        if (weekMode) {
+            List<Lesson> w = Store.getWeekly(this, weekday);
+            if (w != null) items.addAll(w);
             saved = true;
         } else {
-            List<Lesson> last = Store.latestOther(this, d);
-            if (last != null) items.addAll(last);
-            saved = false;
+            List<Lesson> o = Store.getOverride(this, date);
+            List<Lesson> w = Store.getWeekly(this, dow);
+            isOverride = o != null;
+            hasWeekly = w != null;
+            if (o != null) {
+                items.addAll(o);
+                saved = true;
+            } else if (w != null) {
+                items.addAll(w);
+                saved = true;
+            } else {
+                List<Lesson> last = Store.latestOther(this, date);
+                if (last != null) items.addAll(last);
+                saved = false;
+            }
         }
         adapter.notifyDataSetChanged();
         updateHeader();
     }
 
+    private static final String[] WEEKDAYS = {
+            "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"
+    };
+
     private void updateHeader() {
+        if (weekMode) {
+            dateLabel.setText(WEEKDAYS[weekday - 1]);
+            saveBtn.setVisibility(View.GONE);
+            hint.setText(items.isEmpty()
+                    ? "Задай обычный порядок уроков на этот день недели. Он будет подставляться сам каждую неделю."
+                    : "Этот порядок подставляется каждую неделю. Перетаскивай за ≡, нажми на урок, чтобы изменить.");
+            return;
+        }
+
         LocalDate today = LocalDate.now();
         String rel;
         if (date.equals(today)) rel = "Сегодня";
@@ -135,20 +197,30 @@ public class MainActivity extends Activity {
         String d = date.format(DATE_FMT);
         dateLabel.setText(rel == null ? capitalize(d) : rel + ", " + d);
 
-        if (items.isEmpty()) {
-            hint.setText("Добавь уроки кнопкой «+ Урок» или вставь списком через «Текстом».");
+        if (items.isEmpty() && !isOverride) {
+            hint.setText("Добавь уроки кнопкой «+ Урок» или задай недельное расписание в «Неделя».");
             saveBtn.setVisibility(View.GONE);
         } else if (!saved) {
             hint.setText("Это порядок с прошлого раза. Перетащи уроки за ≡ или сохрани как есть.");
+            saveBtn.setText("Сохранить на этот день");
+            saveBtn.setVisibility(View.VISIBLE);
+        } else if (isOverride) {
+            hint.setText("Изменено только на этот день, недельное расписание не тронуто.");
+            saveBtn.setText(hasWeekly ? "Вернуть недельное" : "Очистить этот день");
             saveBtn.setVisibility(View.VISIBLE);
         } else {
-            hint.setText("Перетаскивай за ≡ · нажми на урок, чтобы изменить или удалить");
+            hint.setText("Из недельного расписания. Если что-то поменять, это будет только на этот день.");
             saveBtn.setVisibility(View.GONE);
         }
     }
 
     private void persist() {
-        Store.saveSchedule(this, date, items);
+        if (weekMode) {
+            Store.saveWeekly(this, weekday, items);
+        } else {
+            Store.saveSchedule(this, date, items);
+            isOverride = true;
+        }
         saved = true;
         updateHeader();
         WidgetUpdater.updateAll(this);
@@ -307,10 +379,163 @@ public class MainActivity extends Activity {
     }
 
     private void bellsChanged() {
-        bells = Store.getBells(this, date);
-        base = Store.firstNumber(this, date);
-        adapter.notifyDataSetChanged();
+        reload();
         WidgetUpdater.updateAll(this);
+    }
+
+    // ---------- оформление виджета ----------
+
+    private static final int[] BG_COLORS = {
+            0xFF000000, 0xFF1C1C1E, 0xFF3A3A3C, 0xFF0B1E3B, 0xFF14301F, 0xFF2B1B3D, 0xFF3B1420,
+            0xFFFFFFFF, 0xFFF2F2F7, 0xFFDCEBFF
+    };
+    private static final int[] ACCENTS = {
+            0xFF0A84FF, 0xFF64D2FF, 0xFF30D158, 0xFFFFD60A, 0xFFFF9F0A, 0xFFFF453A,
+            0xFFFF375F, 0xFFBF5AF2, 0xFF5E5CE6, 0xFF8E8E93
+    };
+
+    private void lookDialog() {
+        Store.Look look = Store.getLook(this);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+
+        Runnable apply = () -> {
+            Store.saveLook(this, look);
+            WidgetUpdater.updateAll(this);
+        };
+
+        box.addView(label("Фон"));
+        box.addView(swatches(BG_COLORS, look.bg, col -> {
+            look.bg = col;
+            // на светлом фоне сразу включаем тёмный текст
+            look.darkText = isLight(col);
+            apply.run();
+        }));
+
+        TextView alphaLabel = label("Непрозрачность фона: " + look.alpha + "%");
+        box.addView(alphaLabel);
+        SeekBar alpha = new SeekBar(this);
+        alpha.setMax(100);
+        alpha.setProgress(look.alpha);
+        alpha.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int value, boolean fromUser) {
+                alphaLabel.setText("Непрозрачность фона: " + value + "%");
+                look.alpha = value;
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                apply.run();
+            }
+        });
+        box.addView(alpha);
+
+        box.addView(label("Цвет урока (кольцо и выделение)"));
+        box.addView(swatches(ACCENTS, look.accent, col -> {
+            look.accent = col;
+            apply.run();
+        }));
+
+        box.addView(label("Цвет перемены"));
+        box.addView(swatches(ACCENTS, look.brk, col -> {
+            look.brk = col;
+            apply.run();
+        }));
+
+        CheckBox dark = new CheckBox(this);
+        dark.setText("Тёмный текст (для светлого фона)");
+        dark.setChecked(look.darkText);
+        dark.setOnCheckedChangeListener((b, checked) -> {
+            look.darkText = checked;
+            apply.run();
+        });
+        box.addView(dark);
+
+        TextView note = label("Изменения сразу видны на виджете.");
+        note.setTextSize(12);
+        box.addView(note);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("Вид виджета")
+                .setView(scroll)
+                .setPositiveButton("Готово", null)
+                .setNeutralButton("Сбросить", (d, w) -> {
+                    Store.saveLook(this, new Store.Look());
+                    WidgetUpdater.updateAll(this);
+                })
+                .create();
+        // галочку «тёмный текст» обновляем, когда фон выбран автоматически
+        dlg.setOnShowListener(d -> dark.setChecked(look.darkText));
+        dlg.show();
+        lookDarkBox = dark;
+        lookState = look;
+    }
+
+    private CheckBox lookDarkBox;
+    private Store.Look lookState;
+
+    private interface ColorPick {
+        void pick(int color);
+    }
+
+    private TextView label(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(0xFF8E8E93);
+        t.setTextSize(13);
+        t.setPadding(0, dp(14), 0, dp(6));
+        return t;
+    }
+
+    /** Ряд цветных кружков, выбранный обведён. */
+    private View swatches(int[] colors, int selected, ColorPick onPick) {
+        android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        List<View> dots = new ArrayList<>();
+        for (int col : colors) {
+            View dot = new View(this);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
+            lp.setMarginEnd(dp(10));
+            dot.setLayoutParams(lp);
+            dot.setBackground(dotDrawable(col, (col | 0xFF000000) == (selected | 0xFF000000)));
+            dot.setOnClickListener(v -> {
+                for (int i = 0; i < dots.size(); i++) {
+                    dots.get(i).setBackground(dotDrawable(colors[i], dots.get(i) == v));
+                }
+                onPick.pick(col);
+                if (lookDarkBox != null && lookState != null) lookDarkBox.setChecked(lookState.darkText);
+            });
+            dots.add(dot);
+            row.addView(dot);
+        }
+        hs.addView(row);
+        return hs;
+    }
+
+    private android.graphics.drawable.GradientDrawable dotDrawable(int color, boolean selected) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        g.setColor(color);
+        if (selected) g.setStroke(dp(3), 0xFFFFFFFF);
+        else g.setStroke(dp(1), 0xFF48484A);
+        return g;
+    }
+
+    private static boolean isLight(int c) {
+        int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+        return (r * 299 + g * 587 + b * 114) / 1000 > 160;
     }
 
     // ---------- вспомогательное ----------

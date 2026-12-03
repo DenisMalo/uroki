@@ -16,12 +16,13 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Хранение расписаний (по датам), звонков и списка предметов. */
+/** Хранение расписаний, звонков, предметов и оформления. */
 public final class Store {
     private static final String PREFS = "data";
     private static final String KEY_BELLS = "bells";
     private static final String KEY_SCHED = "sched_";
     private static final String KEY_SUBJECTS = "subjects";
+    private static final String KEY_WEEK = "week_";
 
     public static final String DEFAULT_BELLS =
             "08:00-08:40\n08:50-09:30\n09:40-10:20\n10:40-11:20\n"
@@ -99,27 +100,43 @@ public final class Store {
     }
 
     // ---------- Расписания ----------
+    // Недельное расписание: свой список на каждый день недели (1 = пн … 7 = вс).
+    // Изменение на конкретную дату хранится отдельно и перекрывает недельное только в этот день.
 
-    /** null — если на этот день расписание ещё не задано. */
+    /** Что показывать в этот день: изменение на дату, иначе недельное, иначе null. */
     public static List<Lesson> getSchedule(Context c, LocalDate date) {
+        List<Lesson> o = getOverride(c, date);
+        return o != null ? o : getWeekly(c, date.getDayOfWeek().getValue());
+    }
+
+    /** Изменение именно на эту дату (null — если его нет). */
+    public static List<Lesson> getOverride(Context c, LocalDate date) {
         String s = prefs(c).getString(KEY_SCHED + date, null);
         return s == null ? null : fromJson(s);
+    }
+
+    public static void clearOverride(Context c, LocalDate date) {
+        prefs(c).edit().remove(KEY_SCHED + date).apply();
+    }
+
+    public static List<Lesson> getWeekly(Context c, int dow) {
+        String s = prefs(c).getString(KEY_WEEK + dow, null);
+        return s == null ? null : fromJson(s);
+    }
+
+    public static void saveWeekly(Context c, int dow, List<Lesson> list) {
+        SharedPreferences.Editor e = prefs(c).edit();
+        if (list.isEmpty()) e.remove(KEY_WEEK + dow);
+        else e.putString(KEY_WEEK + dow, toJson(list));
+        rememberSubjects(c, e, list);
+        e.apply();
     }
 
     public static void saveSchedule(Context c, LocalDate date, List<Lesson> list) {
         SharedPreferences p = prefs(c);
         SharedPreferences.Editor e = p.edit();
         e.putString(KEY_SCHED + date, toJson(list));
-
-        // запоминаем предметы и их кабинеты для подсказок
-        try {
-            JSONObject subj = new JSONObject(p.getString(KEY_SUBJECTS, "{}"));
-            for (Lesson l : list) {
-                if (!l.isEmpty()) subj.put(l.name, l.room);
-            }
-            e.putString(KEY_SUBJECTS, subj.toString());
-        } catch (JSONException ignored) {
-        }
+        rememberSubjects(c, e, list);
 
         // чистим старые дни
         LocalDate old = LocalDate.now().minusDays(14);
@@ -131,6 +148,18 @@ public final class Store {
             }
         }
         e.apply();
+    }
+
+    /** Запоминаем предметы и кабинеты для подсказок. */
+    private static void rememberSubjects(Context c, SharedPreferences.Editor e, List<Lesson> list) {
+        try {
+            JSONObject subj = new JSONObject(prefs(c).getString(KEY_SUBJECTS, "{}"));
+            for (Lesson l : list) {
+                if (!l.isEmpty()) subj.put(l.name, l.room);
+            }
+            e.putString(KEY_SUBJECTS, subj.toString());
+        } catch (JSONException ignored) {
+        }
     }
 
     /** Самое свежее сохранённое расписание (кроме указанного дня) — для автозаполнения. */
@@ -145,7 +174,7 @@ public final class Store {
             } catch (Exception ignored) {
             }
         }
-        return best == null ? null : getSchedule(c, best);
+        return best == null ? null : getOverride(c, best);
     }
 
     /** Все предметы, которые когда-либо вводились: название → кабинет. */
@@ -161,6 +190,37 @@ public final class Store {
         } catch (JSONException ignored) {
         }
         return out;
+    }
+
+    // ---------- Оформление виджета ----------
+
+    public static final class Look {
+        public int bg = 0xFF000000;
+        public int alpha = 100;          // непрозрачность фона, %
+        public int accent = 0xFF0A84FF;  // урок
+        public int brk = 0xFFFF9F0A;     // перемена
+        public boolean darkText = false;
+    }
+
+    public static Look getLook(Context c) {
+        SharedPreferences p = prefs(c);
+        Look l = new Look();
+        l.bg = p.getInt("look_bg", l.bg);
+        l.alpha = p.getInt("look_alpha", l.alpha);
+        l.accent = p.getInt("look_accent", l.accent);
+        l.brk = p.getInt("look_break", l.brk);
+        l.darkText = p.getBoolean("look_dark", l.darkText);
+        return l;
+    }
+
+    public static void saveLook(Context c, Look l) {
+        prefs(c).edit()
+                .putInt("look_bg", l.bg)
+                .putInt("look_alpha", l.alpha)
+                .putInt("look_accent", l.accent)
+                .putInt("look_break", l.brk)
+                .putBoolean("look_dark", l.darkText)
+                .apply();
     }
 
     private static String toJson(List<Lesson> list) {
