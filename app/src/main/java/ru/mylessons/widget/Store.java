@@ -1,0 +1,192 @@
+package ru.mylessons.widget;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Хранение расписаний (по датам), звонков и списка предметов. */
+public final class Store {
+    private static final String PREFS = "data";
+    private static final String KEY_BELLS = "bells";
+    private static final String KEY_SCHED = "sched_";
+    private static final String KEY_SUBJECTS = "subjects";
+
+    public static final String DEFAULT_BELLS =
+            "08:00-08:40\n08:50-09:30\n09:40-10:20\n10:40-11:20\n"
+                    + "11:40-12:20\n12:30-13:10\n13:20-14:00\n14:10-14:50";
+
+    private static final Pattern BELL = Pattern.compile(
+            "(\\d{1,2})[:.](\\d{2})\\s*[-–—]\\s*(\\d{1,2})[:.](\\d{2})");
+
+    private Store() {}
+
+    private static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    // ---------- Звонки ----------
+
+    // day: 0 — обычные дни, 1..7 — свой вариант для дня недели (1 = понедельник)
+    private static String bellsKey(int day) {
+        return day == 0 ? KEY_BELLS : KEY_BELLS + "_" + day;
+    }
+
+    public static boolean hasOwnBells(Context c, int day) {
+        return day != 0 && prefs(c).contains(bellsKey(day));
+    }
+
+    /** Ключ, по которому реально берутся звонки этого дня. */
+    private static String effectiveKey(Context c, int day) {
+        return hasOwnBells(c, day) ? bellsKey(day) : KEY_BELLS;
+    }
+
+    public static String getBellsText(Context c, int day) {
+        return prefs(c).getString(effectiveKey(c, day), DEFAULT_BELLS);
+    }
+
+    /** Есть ли нулевой урок (тогда первая строка звонков — урок 0). */
+    public static boolean hasZero(Context c, int day) {
+        return prefs(c).getBoolean(effectiveKey(c, day) + "_zero", false);
+    }
+
+    public static void setBells(Context c, int day, String text, boolean zero) {
+        prefs(c).edit()
+                .putString(bellsKey(day), text)
+                .putBoolean(bellsKey(day) + "_zero", zero)
+                .apply();
+    }
+
+    public static void clearOwnBells(Context c, int day) {
+        prefs(c).edit().remove(bellsKey(day)).remove(bellsKey(day) + "_zero").apply();
+    }
+
+    public static List<int[]> getBells(Context c, LocalDate d) {
+        return parseBells(getBellsText(c, d.getDayOfWeek().getValue()));
+    }
+
+    /** С какого номера считать уроки в этот день: 0 или 1. */
+    public static int firstNumber(Context c, LocalDate d) {
+        return hasZero(c, d.getDayOfWeek().getValue()) ? 0 : 1;
+    }
+
+    /** Каждый элемент: {начало, конец} в секундах от полуночи. */
+    public static List<int[]> parseBells(String text) {
+        List<int[]> out = new ArrayList<>();
+        Matcher m = BELL.matcher(text == null ? "" : text);
+        while (m.find()) {
+            int s = (Integer.parseInt(m.group(1)) * 60 + Integer.parseInt(m.group(2))) * 60;
+            int e = (Integer.parseInt(m.group(3)) * 60 + Integer.parseInt(m.group(4))) * 60;
+            if (e > s) out.add(new int[]{s, e});
+        }
+        return out;
+    }
+
+    public static String formatBell(int[] b) {
+        return String.format(Locale.US, "%d:%02d–%d:%02d",
+                b[0] / 3600, (b[0] / 60) % 60, b[1] / 3600, (b[1] / 60) % 60);
+    }
+
+    // ---------- Расписания ----------
+
+    /** null — если на этот день расписание ещё не задано. */
+    public static List<Lesson> getSchedule(Context c, LocalDate date) {
+        String s = prefs(c).getString(KEY_SCHED + date, null);
+        return s == null ? null : fromJson(s);
+    }
+
+    public static void saveSchedule(Context c, LocalDate date, List<Lesson> list) {
+        SharedPreferences p = prefs(c);
+        SharedPreferences.Editor e = p.edit();
+        e.putString(KEY_SCHED + date, toJson(list));
+
+        // запоминаем предметы и их кабинеты для подсказок
+        try {
+            JSONObject subj = new JSONObject(p.getString(KEY_SUBJECTS, "{}"));
+            for (Lesson l : list) {
+                if (!l.isEmpty()) subj.put(l.name, l.room);
+            }
+            e.putString(KEY_SUBJECTS, subj.toString());
+        } catch (JSONException ignored) {
+        }
+
+        // чистим старые дни
+        LocalDate old = LocalDate.now().minusDays(14);
+        for (String k : p.getAll().keySet()) {
+            if (!k.startsWith(KEY_SCHED)) continue;
+            try {
+                if (LocalDate.parse(k.substring(KEY_SCHED.length())).isBefore(old)) e.remove(k);
+            } catch (Exception ignored) {
+            }
+        }
+        e.apply();
+    }
+
+    /** Самое свежее сохранённое расписание (кроме указанного дня) — для автозаполнения. */
+    public static List<Lesson> latestOther(Context c, LocalDate except) {
+        LocalDate best = null;
+        for (String k : prefs(c).getAll().keySet()) {
+            if (!k.startsWith(KEY_SCHED)) continue;
+            try {
+                LocalDate d = LocalDate.parse(k.substring(KEY_SCHED.length()));
+                if (d.equals(except)) continue;
+                if (best == null || d.isAfter(best)) best = d;
+            } catch (Exception ignored) {
+            }
+        }
+        return best == null ? null : getSchedule(c, best);
+    }
+
+    /** Все предметы, которые когда-либо вводились: название → кабинет. */
+    public static LinkedHashMap<String, String> subjects(Context c) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        try {
+            JSONObject o = new JSONObject(prefs(c).getString(KEY_SUBJECTS, "{}"));
+            Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                out.put(k, o.optString(k, ""));
+            }
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    private static String toJson(List<Lesson> list) {
+        JSONArray a = new JSONArray();
+        for (Lesson l : list) {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("n", l.name);
+                o.put("r", l.room);
+            } catch (JSONException ignored) {
+            }
+            a.put(o);
+        }
+        return a.toString();
+    }
+
+    private static List<Lesson> fromJson(String s) {
+        List<Lesson> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(s);
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                out.add(new Lesson(o.optString("n", ""), o.optString("r", "")));
+            }
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+}
