@@ -89,6 +89,7 @@ public final class HwLogic {
     public static boolean reconcile(Source src, List<Homework> list, LocalDate today, long now, ZoneId zone) {
         boolean changed = false;
         for (Homework h : list) {
+            if (h.doneMode == DONE) continue;                            // отмечено выполненным — дата замораживается
             if (h.due != null && autoDone(src, h, now, zone)) continue; // урок уже прошёл
             LocalDate nd = computeDue(src, h.subject, h.from, today);
             if (!Objects.equals(nd, h.due)) {

@@ -79,7 +79,11 @@ public final class Photos {
 
     /** Загрузить фото не крупнее maxPx по большей стороне. */
     public static Bitmap load(Context c, String name, int maxPx) {
-        String path = file(c, name).getAbsolutePath();
+        return loadFile(file(c, name), maxPx);
+    }
+
+    public static Bitmap loadFile(File f, int maxPx) {
+        String path = f.getAbsolutePath();
         BitmapFactory.Options b = new BitmapFactory.Options();
         b.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(path, b);

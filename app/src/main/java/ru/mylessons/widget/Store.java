@@ -106,7 +106,37 @@ public final class Store {
     /** Что показывать в этот день: изменение на дату, иначе недельное, иначе null. */
     public static List<Lesson> getSchedule(Context c, LocalDate date) {
         List<Lesson> o = getOverride(c, date);
-        return o != null ? o : getWeekly(c, date.getDayOfWeek().getValue());
+        if (o != null) return o;
+        List<Lesson> w = getWeekly(c, date.getDayOfWeek().getValue());
+        if (w != null) return w;
+        // недельное расписание задано, а на этот день в нём пусто — значит, уроков нет
+        return hasAnyWeekly(c) ? new ArrayList<>() : null;
+    }
+
+    public static boolean hasAnyWeekly(Context c) {
+        for (String k : prefs(c).getAll().keySet()) if (k.startsWith(KEY_WEEK)) return true;
+        return false;
+    }
+
+    /** Предметы, которые реально есть в расписании: недельное + изменения с сегодняшнего дня. Ключ → название. */
+    public static LinkedHashMap<String, String> activeSubjects(Context c) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        for (int d = 1; d <= 7; d++) addSubjects(out, getWeekly(c, d));
+        LocalDate today = LocalDate.now();
+        for (String k : prefs(c).getAll().keySet()) {
+            if (!k.startsWith(KEY_SCHED)) continue;
+            try {
+                LocalDate d = LocalDate.parse(k.substring(KEY_SCHED.length()));
+                if (!d.isBefore(today)) addSubjects(out, getOverride(c, d));
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static void addSubjects(LinkedHashMap<String, String> out, List<Lesson> list) {
+        if (list == null) return;
+        for (Lesson l : list) if (!l.isEmpty() && !out.containsKey(l.key())) out.put(l.key(), l.name);
     }
 
     /** Изменение именно на эту дату (null — если его нет). */
@@ -200,6 +230,9 @@ public final class Store {
         public int accent = 0xFF0A84FF;  // урок
         public int brk = 0xFFFF9F0A;     // перемена
         public boolean darkText = false;
+        public boolean photo = false;    // фото на фоне
+        public int dim = 35;             // затемнение фото, %
+        public long photoVer = 0;        // меняется при каждом сохранении фото
     }
 
     public static Look getLook(Context c) {
@@ -210,6 +243,9 @@ public final class Store {
         l.accent = p.getInt("look_accent", l.accent);
         l.brk = p.getInt("look_break", l.brk);
         l.darkText = p.getBoolean("look_dark", l.darkText);
+        l.photo = p.getBoolean("look_photo", l.photo);
+        l.dim = p.getInt("look_dim", l.dim);
+        l.photoVer = p.getLong("look_photo_ver", l.photoVer);
         return l;
     }
 
@@ -220,7 +256,26 @@ public final class Store {
                 .putInt("look_accent", l.accent)
                 .putInt("look_break", l.brk)
                 .putBoolean("look_dark", l.darkText)
+                .putBoolean("look_photo", l.photo)
+                .putInt("look_dim", l.dim)
+                .putLong("look_photo_ver", l.photoVer)
                 .apply();
+    }
+
+    // ---------- Реальные размеры виджета (dp) для каждого варианта: 0 = 2×2, 1 = 3×2, 2 = 4×2 ----------
+
+    private static final int[][] DEFAULT_SIZE = {{180, 180}, {270, 180}, {360, 180}};
+
+    public static int[] getMeasured(Context c, int cat) {
+        SharedPreferences p = prefs(c);
+        return new int[]{p.getInt("size_w_" + cat, DEFAULT_SIZE[cat][0]),
+                p.getInt("size_h_" + cat, DEFAULT_SIZE[cat][1])};
+    }
+
+    public static void setMeasured(Context c, int cat, int w, int h) {
+        int[] old = getMeasured(c, cat);
+        if (old[0] == w && old[1] == h) return;
+        prefs(c).edit().putInt("size_w_" + cat, w).putInt("size_h_" + cat, h).apply();
     }
 
     // ---------- Уведомления о ДЗ ----------

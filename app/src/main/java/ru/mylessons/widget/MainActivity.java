@@ -229,6 +229,8 @@ public class MainActivity extends BaseActivity {
             } else if (w != null) {
                 items.addAll(w);
                 saved = true;
+            } else if (Store.hasAnyWeekly(this)) {
+                saved = true; // по недельному в этот день уроков нет
             } else {
                 List<Lesson> last = Store.latestOther(this, date);
                 if (last != null) items.addAll(last);
@@ -264,7 +266,9 @@ public class MainActivity extends BaseActivity {
         dateLabel.setText(rel == null ? capitalize(d) : rel + ", " + d);
 
         if (items.isEmpty() && !isOverride) {
-            hint.setText("Добавь уроки или задай недельное расписание в «Настройки → Недельное расписание».");
+            hint.setText(Store.hasAnyWeekly(this)
+                    ? "По недельному расписанию в этот день уроков нет. Можно добавить уроки только на этот день."
+                    : "Добавь уроки или задай недельное расписание в «Настройки → Недельное расписание».");
             saveBtn.setVisibility(View.GONE);
         } else if (!saved) {
             hint.setText("Это порядок с прошлого раза. Перетащи уроки за ≡ или сохрани как есть.");
@@ -519,7 +523,7 @@ public class MainActivity extends BaseActivity {
             }
         }
         List<String> others = new ArrayList<>();
-        for (String n : Store.subjects(this).keySet()) {
+        for (String n : Store.activeSubjects(this).values()) {
             if (!keys.contains(Lesson.key(n))) {
                 others.add(n);
                 keys.add(Lesson.key(n));
@@ -762,10 +766,7 @@ public class MainActivity extends BaseActivity {
         box.addView(label("Предметы в уведомлении"));
 
         // предметы по названию (кабинет не важен), по алфавиту
-        LinkedHashMap<String, String> byKey = new LinkedHashMap<>();
-        for (String n : Store.subjects(this).keySet()) {
-            if (!byKey.containsKey(Lesson.key(n))) byKey.put(Lesson.key(n), n);
-        }
+        LinkedHashMap<String, String> byKey = Store.activeSubjects(this);
         List<String> keys = new ArrayList<>(byKey.keySet());
         Collator col = Collator.getInstance(RU);
         keys.sort((a, b) -> col.compare(byKey.get(a), byKey.get(b)));
@@ -838,8 +839,21 @@ public class MainActivity extends BaseActivity {
             WidgetUpdater.updateAll(this);
         };
 
-        box.addView(label("Фон"));
-        box.addView(swatches(BG_COLORS, look.bg, c -> {
+        Button photo = new Button(this, null, 0, R.style.Btn_Secondary);
+        photo.setText(look.photo ? "🖼  Фото на фоне — изменить" : "🖼  Поставить фото на фон");
+        AlertDialog[] lookDlg = new AlertDialog[1];
+        photo.setOnClickListener(v -> {
+            if (lookDlg[0] != null) lookDlg[0].dismiss(); // редактор сам сохранит настройки
+            startActivity(new Intent(this, BgEditorActivity.class));
+        });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(8);
+        box.addView(photo, plp);
+
+        box.addView(label(look.photo ? "Фон (выбор цвета уберёт фото)" : "Фон"));
+        box.addView(swatches(BG_COLORS, look.photo ? 0 : look.bg, c -> {
+            look.photo = false;
             look.bg = c;
             look.darkText = isLight(c); // на светлом фоне сразу тёмный текст
             apply.run();
@@ -896,7 +910,7 @@ public class MainActivity extends BaseActivity {
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
-        dialog().setTitle("Вид виджета")
+        lookDlg[0] = dialog().setTitle("Вид виджета")
                 .setView(scroll)
                 .setPositiveButton("Готово", null)
                 .setNeutralButton("Сбросить", (d, w) -> {

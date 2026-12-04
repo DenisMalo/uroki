@@ -102,24 +102,31 @@ public final class WidgetUpdater {
         f.pal = new Pal(f.look);
 
         for (int id : ids) {
+            // реальный размер этого виджета (в портретной ориентации): ширина = MIN_WIDTH, высота = MAX_HEIGHT
+            Bundle o = mgr.getAppWidgetOptions(id);
+            int w = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0);
+            int h = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0);
+            int cat = BgImages.category(w > 0 ? w : 300);
+            if (w > 0 && h > 0) Store.setMeasured(ctx, cat, w, h);
+            int wideCat = Math.max(1, cat); // широкий вариант — кадр 3×2 или 4×2
+
             RemoteViews v;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 // Android 12+: система сама выбирает вариант по размеру виджета
                 Map<SizeF, RemoteViews> m = new HashMap<>();
-                m.put(new SizeF(100f, 80f), build(f, false));
-                m.put(new SizeF(WIDE_DP, 80f), build(f, true));
+                m.put(new SizeF(100f, 80f), build(f, false, 0));
+                m.put(new SizeF(WIDE_DP, 80f), build(f, true, wideCat));
                 v = new RemoteViews(m);
             } else {
-                Bundle o = mgr.getAppWidgetOptions(id);
-                int w = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 300);
-                v = build(f, w >= WIDE_DP);
+                boolean wide = (w > 0 ? w : 300) >= WIDE_DP;
+                v = build(f, wide, wide ? wideCat : 0);
             }
             mgr.updateAppWidget(id, v);
         }
         schedule(ctx, f.st.nextUpdateAt);
     }
 
-    private static RemoteViews build(Frame f, boolean wide) {
+    private static RemoteViews build(Frame f, boolean wide, int photoCat) {
         Context ctx = f.ctx;
         Calc.State st = f.st;
         List<Lesson> lessons = f.lessons;
@@ -134,9 +141,18 @@ public final class WidgetUpdater {
         v.setOnClickPendingIntent(R.id.root, PendingIntent.getActivity(ctx, 1, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
 
-        // фон
-        v.setInt(R.id.bg, "setColorFilter", f.look.bg | 0xFF000000);
-        v.setInt(R.id.bg, "setImageAlpha", Math.round(f.look.alpha * 255 / 100f));
+        // фон: фото с затемнением или сплошной цвет
+        int pc = f.look.photo ? BgImages.available(ctx, photoCat) : -1;
+        if (pc >= 0) {
+            v.setViewVisibility(R.id.bgPhoto, View.VISIBLE);
+            v.setImageViewUri(R.id.bgPhoto, BgImages.uri(ctx, pc, f.look.photoVer));
+            v.setInt(R.id.bg, "setColorFilter", 0xFF000000);
+            v.setInt(R.id.bg, "setImageAlpha", Math.round(f.look.dim * 255 / 100f));
+        } else {
+            v.setViewVisibility(R.id.bgPhoto, View.GONE);
+            v.setInt(R.id.bg, "setColorFilter", f.look.bg | 0xFF000000);
+            v.setInt(R.id.bg, "setImageAlpha", Math.round(f.look.alpha * 255 / 100f));
+        }
 
         v.setTextViewText(R.id.day,
                 f.today.getDayOfWeek().getDisplayName(TextStyle.FULL_STANDALONE, RU).toUpperCase(RU));
