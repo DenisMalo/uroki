@@ -223,6 +223,42 @@ public final class Store {
                 .apply();
     }
 
+    // ---------- Уведомления о ДЗ ----------
+
+    public static boolean notifOn(Context c) {
+        return prefs(c).getBoolean("notif_on", true);
+    }
+
+    public static void setNotifOn(Context c, boolean on) {
+        prefs(c).edit().putBoolean("notif_on", on).apply();
+    }
+
+    /** Время уведомления, минуты от полуночи (по умолчанию 20:00). */
+    public static int notifTime(Context c) {
+        return prefs(c).getInt("notif_time", 20 * 60);
+    }
+
+    public static void setNotifTime(Context c, int minutes) {
+        prefs(c).edit().putInt("notif_time", minutes).apply();
+    }
+
+    /** Ключи предметов, для которых уведомления выключены. */
+    public static java.util.Set<String> notifOff(Context c) {
+        return new java.util.HashSet<>(prefs(c).getStringSet("notif_off", new java.util.HashSet<>()));
+    }
+
+    public static void setNotifOff(Context c, java.util.Set<String> keys) {
+        prefs(c).edit().putStringSet("notif_off", new java.util.HashSet<>(keys)).apply();
+    }
+
+    public static boolean flag(Context c, String name) {
+        return prefs(c).getBoolean("flag_" + name, false);
+    }
+
+    public static void setFlag(Context c, String name) {
+        prefs(c).edit().putBoolean("flag_" + name, true).apply();
+    }
+
     private static String toJson(List<Lesson> list) {
         JSONArray a = new JSONArray();
         for (Lesson l : list) {

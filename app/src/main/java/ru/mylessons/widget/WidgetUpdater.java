@@ -128,8 +128,9 @@ public final class WidgetUpdater {
         RemoteViews v = new RemoteViews(ctx.getPackageName(),
                 wide ? R.layout.widget_layout : R.layout.widget_small);
 
-        Intent open = new Intent(ctx, MainActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        // нажатие на виджет — запись ДЗ (или список домашки вне уроков)
+        Intent open = new Intent(ctx, HomeworkActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
         v.setOnClickPendingIntent(R.id.root, PendingIntent.getActivity(ctx, 1, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
 

@@ -1,11 +1,17 @@
 package ru.mylessons.widget;
 
-import android.app.Activity;
+import android.Manifest;
 import android.app.AlertDialog;
+import android.app.TimePickerDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
-import android.util.TypedValue;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.AbsoluteSizeSpan;
+import android.text.style.ForegroundColorSpan;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
@@ -15,37 +21,47 @@ import android.widget.AutoCompleteTextView;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import java.text.Collator;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
-public class MainActivity extends Activity {
-    private static final Locale RU = Locale.forLanguageTag("ru");
+public class MainActivity extends BaseActivity {
+    public static final String EXTRA_TAB = "tab";
+    public static final int TAB_SCHEDULE = 0, TAB_HW = 1, TAB_SETTINGS = 2;
+
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("EEEE, d MMMM", RU);
+    private static final int GREY = 0xFF8E8E93;
+    private static final int ACCENT = 0xFF0A84FF;
 
+    // ----- расписание -----
     private final List<Lesson> items = new ArrayList<>();
     private List<int[]> bells = new ArrayList<>();
     private LocalDate date;
     private int base = 1;
     private boolean saved;
-
-    /** Режим «Недельное расписание»: правим шаблон дня недели, а не конкретную дату. */
     private boolean weekMode;
-    private int weekday = 1;          // 1 = пн … 7 = вс
-    private boolean isOverride;       // на эту дату есть своё изменение
-    private boolean hasWeekly;        // на этот день недели задано недельное
+    private int weekday = 1;
+    private boolean isOverride;
+    private boolean hasWeekly;
+    private Map<String, HwLogic.Homework> hwToday = new HashMap<>();
 
     private LessonAdapter adapter;
     private ItemTouchHelper touchHelper;
@@ -53,15 +69,87 @@ public class MainActivity extends Activity {
     private TextView hint;
     private Button saveBtn;
 
+    // ----- домашка -----
+    private final List<Object> hwRows = new ArrayList<>();
+    private HwAdapter hwAdapter;
+    private TextView hwEmpty;
+
+    // ----- вкладки -----
+    private int tab = TAB_SCHEDULE;
+    private View[] panes;
+    private TextView[] tabs;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(R.layout.activity_main);
+        weekMode = this instanceof WeekActivity;
 
         dateLabel = findViewById(R.id.dateLabel);
         hint = findViewById(R.id.hint);
         saveBtn = findViewById(R.id.saveBtn);
 
+        panes = new View[]{findViewById(R.id.paneSchedule), findViewById(R.id.paneHw),
+                findViewById(R.id.paneSettings)};
+        tabs = new TextView[]{findViewById(R.id.tabSchedule), findViewById(R.id.tabHw),
+                findViewById(R.id.tabSettings)};
+        for (int i = 0; i < tabs.length; i++) {
+            int t = i;
+            tabs[i].setOnClickListener(v -> showTab(t));
+        }
+
+        setupSchedule();
+        setupHomework();
+        setupSettings();
+
+        date = LocalDate.now();
+        weekday = date.getDayOfWeek().getValue();
+        if (weekMode) {
+            ((TextView) findViewById(R.id.screenTitle)).setText("Неделя");
+            findViewById(R.id.nav).setVisibility(View.GONE);
+            tab = TAB_SCHEDULE;
+        } else {
+            tab = getIntent().getIntExtra(EXTRA_TAB, TAB_SCHEDULE);
+            askNotificationPermissionOnce();
+        }
+        showTab(tab);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (!weekMode && intent.hasExtra(EXTRA_TAB)) showTab(intent.getIntExtra(EXTRA_TAB, TAB_SCHEDULE));
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!weekMode) {
+            date = date == null ? LocalDate.now() : date;
+            HwStore.reconcile(this);
+            Notify.schedule(this);
+        }
+        reload();
+        refreshHw();
+        WidgetUpdater.updateAll(this);
+    }
+
+    private void showTab(int t) {
+        tab = t;
+        for (int i = 0; i < panes.length; i++) {
+            panes[i].setVisibility(i == t ? View.VISIBLE : View.GONE);
+            tabs[i].setBackgroundResource(i == t ? R.drawable.tab_selected : 0);
+            tabs[i].setTextColor(i == t ? ACCENT : GREY);
+        }
+        if (t == TAB_HW) refreshHw();
+    }
+
+    // =====================================================================
+    // Расписание
+    // =====================================================================
+
+    private void setupSchedule() {
         RecyclerView list = findViewById(R.id.list);
         list.setLayoutManager(new LinearLayoutManager(this));
         adapter = new LessonAdapter();
@@ -91,24 +179,12 @@ public class MainActivity extends Activity {
                 super.clearView(rv, vh);
                 if (moved) {
                     moved = false;
-                    adapter.notifyDataSetChanged(); // перенумеровать
+                    adapter.notifyDataSetChanged();
                     persist();
                 }
             }
         });
         touchHelper.attachToRecyclerView(list);
-
-        weekMode = getIntent().getBooleanExtra("week", false);
-        date = LocalDate.now();
-        weekday = date.getDayOfWeek().getValue();
-        if (weekMode) {
-            ((TextView) findViewById(R.id.screenTitle)).setText("Неделя");
-            findViewById(R.id.week).setVisibility(View.GONE);
-            findViewById(R.id.look).setVisibility(View.GONE);
-        }
-        findViewById(R.id.week).setOnClickListener(v ->
-                startActivity(new Intent(this, MainActivity.class).putExtra("week", true)));
-        findViewById(R.id.look).setOnClickListener(v -> lookDialog());
 
         findViewById(R.id.prev).setOnClickListener(v -> shift(-1));
         findViewById(R.id.next).setOnClickListener(v -> shift(1));
@@ -116,30 +192,18 @@ public class MainActivity extends Activity {
             if (!saved) {
                 persist();
             } else if (isOverride) {
-                // вернуть недельное расписание на этот день
                 Store.clearOverride(this, date);
+                scheduleChanged();
                 reload();
-                WidgetUpdater.updateAll(this);
             }
         });
         findViewById(R.id.add).setOnClickListener(v -> editDialog(-1));
         findViewById(R.id.paste).setOnClickListener(v -> pasteDialog());
-        findViewById(R.id.bells).setOnClickListener(v -> bellsDialog());
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        reload();
-        WidgetUpdater.updateAll(this);
     }
 
     private void shift(int delta) {
-        if (weekMode) {
-            weekday = ((weekday - 1 + delta) % 7 + 7) % 7 + 1;
-        } else {
-            date = date.plusDays(delta);
-        }
+        if (weekMode) weekday = ((weekday - 1 + delta) % 7 + 7) % 7 + 1;
+        else date = date.plusDays(delta);
         reload();
     }
 
@@ -153,6 +217,7 @@ public class MainActivity extends Activity {
             List<Lesson> w = Store.getWeekly(this, weekday);
             if (w != null) items.addAll(w);
             saved = true;
+            hwToday = new HashMap<>();
         } else {
             List<Lesson> o = Store.getOverride(this, date);
             List<Lesson> w = Store.getWeekly(this, dow);
@@ -169,6 +234,7 @@ public class MainActivity extends Activity {
                 if (last != null) items.addAll(last);
                 saved = false;
             }
+            hwToday = HwStore.dueOn(this, date);
         }
         adapter.notifyDataSetChanged();
         updateHeader();
@@ -183,8 +249,8 @@ public class MainActivity extends Activity {
             dateLabel.setText(WEEKDAYS[weekday - 1]);
             saveBtn.setVisibility(View.GONE);
             hint.setText(items.isEmpty()
-                    ? "Задай обычный порядок уроков на этот день недели. Он будет подставляться сам каждую неделю."
-                    : "Этот порядок подставляется каждую неделю. Перетаскивай за ≡, нажми на урок, чтобы изменить.");
+                    ? "Задай обычный порядок уроков на этот день недели — он будет подставляться сам."
+                    : "Подставляется каждую неделю. Перетаскивай за ≡, нажми на урок, чтобы изменить.");
             return;
         }
 
@@ -198,7 +264,7 @@ public class MainActivity extends Activity {
         dateLabel.setText(rel == null ? capitalize(d) : rel + ", " + d);
 
         if (items.isEmpty() && !isOverride) {
-            hint.setText("Добавь уроки кнопкой «+ Урок» или задай недельное расписание в «Неделя».");
+            hint.setText("Добавь уроки или задай недельное расписание в «Настройки → Недельное расписание».");
             saveBtn.setVisibility(View.GONE);
         } else if (!saved) {
             hint.setText("Это порядок с прошлого раза. Перетащи уроки за ≡ или сохрани как есть.");
@@ -209,7 +275,7 @@ public class MainActivity extends Activity {
             saveBtn.setText(hasWeekly ? "Вернуть недельное" : "Очистить этот день");
             saveBtn.setVisibility(View.VISIBLE);
         } else {
-            hint.setText("Из недельного расписания. Если что-то поменять, это будет только на этот день.");
+            hint.setText("Из недельного расписания. Если что-то поменять — только на этот день.");
             saveBtn.setVisibility(View.GONE);
         }
     }
@@ -222,26 +288,33 @@ public class MainActivity extends Activity {
             isOverride = true;
         }
         saved = true;
+        scheduleChanged();
         updateHeader();
-        WidgetUpdater.updateAll(this);
     }
 
-    // ---------- диалоги ----------
+    /** Расписание поменялось: перенести ДЗ и обновить виджет. */
+    private void scheduleChanged() {
+        HwStore.reconcile(this);
+        if (!weekMode) hwToday = HwStore.dueOn(this, date);
+        adapter.notifyDataSetChanged();
+        WidgetUpdater.updateAll(this);
+    }
 
     private void editDialog(int pos) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(20);
-        box.setPadding(pad, dp(8), pad, 0);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
 
         AutoCompleteTextView name = new AutoCompleteTextView(this);
         name.setHint("Предмет (пусто — окно «—»)");
         name.setSingleLine(true);
         name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        styleField(name);
 
         EditText room = new EditText(this);
         room.setHint("Кабинет");
         room.setSingleLine(true);
+        styleField(room);
 
         LinkedHashMap<String, String> subj = Store.subjects(this);
         ArrayAdapter<String> aa = new ArrayAdapter<>(this,
@@ -262,9 +335,12 @@ public class MainActivity extends Activity {
             room.setText(l.room);
         }
         box.addView(name);
-        box.addView(room);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(10);
+        box.addView(room, lp);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(this)
+        AlertDialog.Builder b = dialog()
                 .setTitle(pos < 0 ? "Новый урок" : "Урок " + (pos + base))
                 .setView(box)
                 .setPositiveButton("Готово", (d, w) -> {
@@ -288,21 +364,19 @@ public class MainActivity extends Activity {
 
     private void pasteDialog() {
         EditText et = new EditText(this);
-        et.setHint("Например:\n1. —\n2. Англ 10\n3. Рус.яз 4\n4. Матем 31\n\nили: англ, рус, матем");
+        et.setHint("Например:\n1. Физика (209)\n2. Алгебра (210)\n3. —\n\nили: англ, рус, матем");
         et.setMinLines(6);
         et.setGravity(android.view.Gravity.TOP);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        FrameWrap wrap = new FrameWrap(et, dp(20));
+        styleField(et);
 
-        new AlertDialog.Builder(this)
-                .setTitle("Вставить расписание текстом")
-                .setMessage("Скопируй текст с фото (Google Lens → «Текст») и вставь сюда. "
-                        + "Сокращения сами подставятся из твоих предметов.")
-                .setView(wrap.box)
+        dialog().setTitle("Вставить текстом")
+                .setMessage("Скопируй расписание (например, с фото через Google Lens) и вставь сюда.")
+                .setView(padded(et))
                 .setPositiveButton("Расставить", (d, w) -> {
                     List<Lesson> parsed = Parser.parse(et.getText().toString(), Store.subjects(this));
                     if (parsed.isEmpty()) {
-                        Toast.makeText(this, "Не нашёл уроков в тексте", Toast.LENGTH_SHORT).show();
+                        toast("Не нашёл уроков в тексте");
                         return;
                     }
                     items.clear();
@@ -312,6 +386,269 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Отмена", null)
                 .show();
+    }
+
+    private final class LessonAdapter extends RecyclerView.Adapter<LessonAdapter.Holder> {
+
+        final class Holder extends RecyclerView.ViewHolder {
+            final TextView num, time, name, room, handle, hw;
+
+            Holder(View v) {
+                super(v);
+                num = v.findViewById(R.id.num);
+                time = v.findViewById(R.id.time);
+                name = v.findViewById(R.id.name);
+                room = v.findViewById(R.id.room);
+                handle = v.findViewById(R.id.handle);
+                hw = v.findViewById(R.id.hw);
+            }
+        }
+
+        @Override
+        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
+            View v = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_lesson, parent, false);
+            Holder h = new Holder(v);
+            h.handle.setOnTouchListener((view, e) -> {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) touchHelper.startDrag(h);
+                return false;
+            });
+            v.setOnClickListener(view -> {
+                int p = h.getBindingAdapterPosition();
+                if (p >= 0) editDialog(p);
+            });
+            return h;
+        }
+
+        @Override
+        public void onBindViewHolder(Holder h, int i) {
+            Lesson l = items.get(i);
+            h.num.setText(String.valueOf(i + base));
+            h.time.setText(i < bells.size() ? Store.formatBell(bells.get(i)) : "нет звонка");
+            if (l.isEmpty()) {
+                h.name.setText("— окно");
+                h.name.setTextColor(0xFF636366);
+            } else {
+                h.name.setText(l.name);
+                h.name.setTextColor(0xFFFFFFFF);
+            }
+            h.room.setText(l.room.isEmpty() ? "" : "каб. " + l.room);
+
+            // ДЗ, которое сдаётся на этом уроке (только на первом уроке предмета в этот день)
+            HwLogic.Homework hw = l.isEmpty() ? null : hwToday.get(l.key());
+            boolean first = true;
+            for (int j = 0; j < i; j++) if (items.get(j).key().equals(l.key())) first = false;
+            if (hw != null && first) {
+                boolean done = HwStore.isDone(MainActivity.this, hw);
+                String t = hw.text.isEmpty() ? "фото" : hw.text;
+                if (!hw.photos.isEmpty() && !hw.text.isEmpty()) t += "  📷";
+                h.hw.setText((done ? "✓ ДЗ: " : "ДЗ: ") + t);
+                h.hw.setTextColor(done ? 0xFF636366 : ACCENT);
+                h.hw.setVisibility(View.VISIBLE);
+                h.hw.setOnClickListener(v -> openHomework(hw, false, MainActivity.this::afterHwChange));
+            } else {
+                h.hw.setVisibility(View.GONE);
+                h.hw.setOnClickListener(null);
+            }
+        }
+
+        @Override
+        public int getItemCount() {
+            return items.size();
+        }
+    }
+
+    // =====================================================================
+    // Домашка
+    // =====================================================================
+
+    private void setupHomework() {
+        RecyclerView list = findViewById(R.id.hwList);
+        list.setLayoutManager(new LinearLayoutManager(this));
+        hwAdapter = new HwAdapter();
+        list.setAdapter(hwAdapter);
+        hwEmpty = findViewById(R.id.hwEmpty);
+        findViewById(R.id.hwAdd).setOnClickListener(v -> addHomework());
+    }
+
+    private void afterHwChange() {
+        refreshHw();
+        if (!weekMode) hwToday = HwStore.dueOn(this, date);
+        adapter.notifyDataSetChanged();
+    }
+
+    private void refreshHw() {
+        if (hwAdapter == null) return;
+        List<HwLogic.Homework> todo = new ArrayList<>();
+        List<HwLogic.Homework> done = new ArrayList<>();
+        for (HwLogic.Homework h : HwStore.all(this)) {
+            if (HwStore.isDone(this, h)) done.add(h);
+            else todo.add(h);
+        }
+        todo.sort((a, b) -> {
+            if (a.due == null) return b.due == null ? 0 : 1;
+            if (b.due == null) return -1;
+            return a.due.compareTo(b.due);
+        });
+        done.sort((a, b) -> Long.compare(b.created, a.created));
+
+        hwRows.clear();
+        if (!todo.isEmpty()) {
+            hwRows.add("Задано · " + todo.size());
+            hwRows.addAll(todo);
+        }
+        if (!done.isEmpty()) {
+            hwRows.add("Выполнено · " + done.size());
+            hwRows.addAll(done);
+        }
+        hwEmpty.setVisibility(hwRows.isEmpty() ? View.VISIBLE : View.GONE);
+        hwAdapter.notifyDataSetChanged();
+    }
+
+    /** Записать ДЗ вручную: выбрать предмет (сначала сегодняшние уроки). */
+    private void addHomework() {
+        LocalDate today = LocalDate.now();
+        List<String> names = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
+        List<Lesson> s = Store.getSchedule(this, today);
+        if (s != null) {
+            for (Lesson l : s) {
+                if (!l.isEmpty() && !keys.contains(l.key())) {
+                    names.add(l.name);
+                    keys.add(l.key());
+                }
+            }
+        }
+        List<String> others = new ArrayList<>();
+        for (String n : Store.subjects(this).keySet()) {
+            if (!keys.contains(Lesson.key(n))) {
+                others.add(n);
+                keys.add(Lesson.key(n));
+            }
+        }
+        others.sort(Collator.getInstance(RU));
+        names.addAll(others);
+        if (names.isEmpty()) {
+            toast("Сначала добавь уроки в расписание");
+            return;
+        }
+        String[] arr = names.toArray(new String[0]);
+        dialog().setTitle("ДЗ по какому предмету?")
+                .setItems(arr, (d, w) -> {
+                    HwLogic.Homework h = HwStore.find(this, arr[w], today);
+                    boolean isNew = h == null;
+                    if (isNew) h = HwStore.create(this, arr[w], today);
+                    openHomework(h, isNew, this::afterHwChange);
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private final class HwAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+        static final int HEADER = 0, ITEM = 1;
+
+        final class ItemHolder extends RecyclerView.ViewHolder {
+            final CheckBox check;
+            final TextView subj, due, text, meta;
+
+            ItemHolder(View v) {
+                super(v);
+                check = v.findViewById(R.id.hwCheck);
+                subj = v.findViewById(R.id.hwSubj);
+                due = v.findViewById(R.id.hwDue);
+                text = v.findViewById(R.id.hwText);
+                meta = v.findViewById(R.id.hwMeta);
+            }
+        }
+
+        @Override
+        public int getItemViewType(int position) {
+            return hwRows.get(position) instanceof String ? HEADER : ITEM;
+        }
+
+        @Override
+        public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int viewType) {
+            if (viewType == HEADER) {
+                TextView t = new TextView(parent.getContext());
+                t.setTextColor(GREY);
+                t.setTextSize(13);
+                t.setAllCaps(true);
+                t.setLetterSpacing(0.06f);
+                t.setPadding(dp(4), dp(14), 0, dp(8));
+                t.setLayoutParams(new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                return new RecyclerView.ViewHolder(t) {
+                };
+            }
+            View v = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_hw, parent, false);
+            ItemHolder h = new ItemHolder(v);
+            v.setOnClickListener(x -> {
+                int p = h.getBindingAdapterPosition();
+                if (p >= 0 && hwRows.get(p) instanceof HwLogic.Homework) {
+                    openHomework((HwLogic.Homework) hwRows.get(p), false, MainActivity.this::afterHwChange);
+                }
+            });
+            return h;
+        }
+
+        @Override
+        public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
+            Object row = hwRows.get(position);
+            if (row instanceof String) {
+                ((TextView) holder.itemView).setText((String) row);
+                return;
+            }
+            HwLogic.Homework hw = (HwLogic.Homework) row;
+            ItemHolder h = (ItemHolder) holder;
+            boolean done = HwStore.isDone(MainActivity.this, hw);
+
+            h.subj.setText(hw.subject);
+            h.subj.setTextColor(done ? GREY : 0xFFFFFFFF);
+            h.due.setText(hw.due == null ? "нет урока" : "на " + dayLabel(hw.due));
+            h.due.setTextColor(done ? 0xFF636366 : ACCENT);
+            h.text.setText(hw.text.isEmpty() ? "(только фото)" : hw.text);
+            h.text.setTextColor(done ? 0xFF636366 : 0xFFD1D1D6);
+            String meta = "записано " + createdLabel(hw.created);
+            if (!hw.photos.isEmpty()) meta += "  ·  📷 " + hw.photos.size();
+            h.meta.setText(meta);
+
+            h.check.setOnCheckedChangeListener(null);
+            h.check.setChecked(done);
+            h.check.setOnCheckedChangeListener((b, checked) -> {
+                HwStore.setDone(MainActivity.this, hw, checked);
+                b.post(MainActivity.this::afterHwChange);
+            });
+        }
+
+        @Override
+        public int getItemCount() {
+            return hwRows.size();
+        }
+    }
+
+    // =====================================================================
+    // Настройки
+    // =====================================================================
+
+    private void setupSettings() {
+        settingRow(R.id.setWeek, "Недельное расписание", "Обычный порядок уроков на каждый день недели",
+                v -> startActivity(new Intent(this, WeekActivity.class)));
+        settingRow(R.id.setBells, "Звонки", "Время уроков, свои звонки по дням, нулевой урок",
+                v -> bellsDialog());
+        settingRow(R.id.setLook, "Вид виджета", "Цвет фона, прозрачность, цвета урока и перемены",
+                v -> lookDialog());
+        settingRow(R.id.setNotif, "Уведомления о ДЗ", "Время, предметы, включить или выключить",
+                v -> notifDialog());
+    }
+
+    private void settingRow(int id, String title, String sub, View.OnClickListener l) {
+        TextView t = findViewById(id);
+        SpannableStringBuilder b = new SpannableStringBuilder(title);
+        int s = b.length();
+        b.append("\n").append(sub);
+        b.setSpan(new ForegroundColorSpan(GREY), s, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        b.setSpan(new AbsoluteSizeSpan(13, true), s, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        t.setText(b);
+        t.setOnClickListener(l);
     }
 
     private static final String[] DAYS = {
@@ -325,8 +662,7 @@ public class MainActivity extends Activity {
             if (i == 0) rows[i] = DAYS[i] + zero;
             else rows[i] = DAYS[i] + (Store.hasOwnBells(this, i) ? " — свои" + zero : " — как обычно");
         }
-        new AlertDialog.Builder(this)
-                .setTitle("Звонки")
+        dialog().setTitle("Звонки")
                 .setItems(rows, (d, which) -> bellsEditor(which))
                 .setNegativeButton("Закрыть", null)
                 .show();
@@ -341,23 +677,26 @@ public class MainActivity extends Activity {
         et.setText(Store.getBellsText(this, day));
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         et.setGravity(android.view.Gravity.TOP);
+        styleField(et);
 
         CheckBox zero = new CheckBox(this);
         zero.setText("Есть нулевой урок (первая строка — урок 0)");
         zero.setChecked(Store.hasZero(this, day));
 
         box.addView(zero);
-        box.addView(et, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        box.addView(et, lp);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(this)
+        AlertDialog.Builder b = dialog()
                 .setTitle(day == 0 ? "Звонки: обычные дни" : "Звонки: " + DAYS[day].toLowerCase(RU))
-                .setMessage("Каждый урок с новой строки: начало-конец, например 08:00-08:40")
+                .setMessage("Каждый урок с новой строки: начало-конец, например 08:15-08:55")
                 .setView(box)
                 .setPositiveButton("Сохранить", (d, w) -> {
                     String t = et.getText().toString();
                     if (Store.parseBells(t).isEmpty()) {
-                        Toast.makeText(this, "Не понял время. Пример: 08:00-08:40", Toast.LENGTH_LONG).show();
+                        toast("Не понял время. Пример: 08:15-08:55");
                         return;
                     }
                     Store.setBells(this, day, t, zero.isChecked());
@@ -380,10 +719,99 @@ public class MainActivity extends Activity {
 
     private void bellsChanged() {
         reload();
-        WidgetUpdater.updateAll(this);
+        scheduleChanged();
     }
 
-    // ---------- оформление виджета ----------
+    // ----- уведомления -----
+
+    private void askNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < 33 || !Store.notifOn(this)) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        if (Store.flag(this, "asked_notif")) return;
+        Store.setFlag(this, "asked_notif");
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
+    }
+
+    private void notifDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+
+        Switch on = new Switch(this);
+        on.setText("Присылать ДЗ на завтра");
+        on.setTextSize(16);
+        on.setChecked(Store.notifOn(this));
+        box.addView(on);
+
+        Button time = new Button(this, null, 0, R.style.Btn_Secondary);
+        int tm = Store.notifTime(this);
+        time.setText(String.format(Locale.US, "Время: %02d:%02d", tm / 60, tm % 60));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        box.addView(time, lp);
+        time.setOnClickListener(v -> {
+            int cur = Store.notifTime(this);
+            new TimePickerDialog(this, R.style.AppDialog, (tp, h, m) -> {
+                Store.setNotifTime(this, h * 60 + m);
+                time.setText(String.format(Locale.US, "Время: %02d:%02d", h, m));
+                Notify.schedule(this);
+            }, cur / 60, cur % 60, true).show();
+        });
+
+        box.addView(label("Предметы в уведомлении"));
+
+        // предметы по названию (кабинет не важен), по алфавиту
+        LinkedHashMap<String, String> byKey = new LinkedHashMap<>();
+        for (String n : Store.subjects(this).keySet()) {
+            if (!byKey.containsKey(Lesson.key(n))) byKey.put(Lesson.key(n), n);
+        }
+        List<String> keys = new ArrayList<>(byKey.keySet());
+        Collator col = Collator.getInstance(RU);
+        keys.sort((a, b) -> col.compare(byKey.get(a), byKey.get(b)));
+
+        Set<String> off = Store.notifOff(this);
+        if (keys.isEmpty()) {
+            TextView t = label("Предметы появятся, когда добавишь расписание.");
+            box.addView(t);
+        }
+        for (String k : keys) {
+            CheckBox cb = new CheckBox(this);
+            cb.setText(byKey.get(k));
+            cb.setChecked(!off.contains(k));
+            cb.setOnCheckedChangeListener((b, checked) -> {
+                Set<String> o = Store.notifOff(this);
+                if (checked) o.remove(k);
+                else o.add(k);
+                Store.setNotifOff(this, o);
+            });
+            box.addView(cb);
+        }
+
+        TextView note = label("Приходит одним сообщением в выбранное время, если на завтра что-то задано. "
+                + "В воскресенье — ДЗ на понедельник.");
+        note.setTextSize(12);
+        box.addView(note);
+
+        on.setOnCheckedChangeListener((b, checked) -> {
+            Store.setNotifOn(this, checked);
+            Notify.schedule(this);
+            if (checked && Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
+            }
+        });
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        dialog().setTitle("Уведомления о ДЗ")
+                .setView(scroll)
+                .setPositiveButton("Готово", null)
+                .show();
+    }
+
+    // ----- оформление виджета -----
 
     private static final int[] BG_COLORS = {
             0xFF000000, 0xFF1C1C1E, 0xFF3A3A3C, 0xFF0B1E3B, 0xFF14301F, 0xFF2B1B3D, 0xFF3B1420,
@@ -394,8 +822,12 @@ public class MainActivity extends Activity {
             0xFFFF375F, 0xFFBF5AF2, 0xFF5E5CE6, 0xFF8E8E93
     };
 
+    private CheckBox lookDarkBox;
+    private Store.Look lookState;
+
     private void lookDialog() {
         Store.Look look = Store.getLook(this);
+        lookState = look;
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -407,10 +839,9 @@ public class MainActivity extends Activity {
         };
 
         box.addView(label("Фон"));
-        box.addView(swatches(BG_COLORS, look.bg, col -> {
-            look.bg = col;
-            // на светлом фоне сразу включаем тёмный текст
-            look.darkText = isLight(col);
+        box.addView(swatches(BG_COLORS, look.bg, c -> {
+            look.bg = c;
+            look.darkText = isLight(c); // на светлом фоне сразу тёмный текст
             apply.run();
         }));
 
@@ -438,14 +869,14 @@ public class MainActivity extends Activity {
         box.addView(alpha);
 
         box.addView(label("Цвет урока (кольцо и выделение)"));
-        box.addView(swatches(ACCENTS, look.accent, col -> {
-            look.accent = col;
+        box.addView(swatches(ACCENTS, look.accent, c -> {
+            look.accent = c;
             apply.run();
         }));
 
         box.addView(label("Цвет перемены"));
-        box.addView(swatches(ACCENTS, look.brk, col -> {
-            look.brk = col;
+        box.addView(swatches(ACCENTS, look.brk, c -> {
+            look.brk = c;
             apply.run();
         }));
 
@@ -457,64 +888,45 @@ public class MainActivity extends Activity {
             apply.run();
         });
         box.addView(dark);
+        lookDarkBox = dark;
 
         TextView note = label("Изменения сразу видны на виджете.");
         note.setTextSize(12);
         box.addView(note);
 
-        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
-
-        AlertDialog dlg = new AlertDialog.Builder(this)
-                .setTitle("Вид виджета")
+        dialog().setTitle("Вид виджета")
                 .setView(scroll)
                 .setPositiveButton("Готово", null)
                 .setNeutralButton("Сбросить", (d, w) -> {
                     Store.saveLook(this, new Store.Look());
                     WidgetUpdater.updateAll(this);
                 })
-                .create();
-        // галочку «тёмный текст» обновляем, когда фон выбран автоматически
-        dlg.setOnShowListener(d -> dark.setChecked(look.darkText));
-        dlg.show();
-        lookDarkBox = dark;
-        lookState = look;
+                .show();
     }
-
-    private CheckBox lookDarkBox;
-    private Store.Look lookState;
 
     private interface ColorPick {
         void pick(int color);
     }
 
-    private TextView label(String text) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextColor(0xFF8E8E93);
-        t.setTextSize(13);
-        t.setPadding(0, dp(14), 0, dp(6));
-        return t;
-    }
-
-    /** Ряд цветных кружков, выбранный обведён. */
     private View swatches(int[] colors, int selected, ColorPick onPick) {
-        android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(this);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         List<View> dots = new ArrayList<>();
-        for (int col : colors) {
+        for (int c : colors) {
             View dot = new View(this);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
             lp.setMarginEnd(dp(10));
             dot.setLayoutParams(lp);
-            dot.setBackground(dotDrawable(col, (col | 0xFF000000) == (selected | 0xFF000000)));
+            dot.setBackground(dotDrawable(c, (c | 0xFF000000) == (selected | 0xFF000000)));
             dot.setOnClickListener(v -> {
                 for (int i = 0; i < dots.size(); i++) {
                     dots.get(i).setBackground(dotDrawable(colors[i], dots.get(i) == v));
                 }
-                onPick.pick(col);
+                onPick.pick(c);
                 if (lookDarkBox != null && lookState != null) lookDarkBox.setChecked(lookState.darkText);
             });
             dots.add(dot);
@@ -538,78 +950,35 @@ public class MainActivity extends Activity {
         return (r * 299 + g * 587 + b * 114) / 1000 > 160;
     }
 
-    // ---------- вспомогательное ----------
+    // =====================================================================
+    // вспомогательное
+    // =====================================================================
 
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                getResources().getDisplayMetrics());
+    private TextView label(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(GREY);
+        t.setTextSize(13);
+        t.setPadding(0, dp(14), 0, dp(6));
+        return t;
+    }
+
+    private void styleField(EditText e) {
+        e.setBackgroundResource(R.drawable.field_bg);
+        e.setPadding(dp(14), dp(12), dp(14), dp(12));
+        e.setTextColor(0xFFFFFFFF);
+        e.setHintTextColor(0xFF636366);
+    }
+
+    private View padded(View child) {
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(child, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return box;
     }
 
     private static String capitalize(String s) {
         return s.isEmpty() ? s : s.substring(0, 1).toUpperCase(RU) + s.substring(1);
-    }
-
-    /** Поле ввода с отступами внутри диалога. */
-    private final class FrameWrap {
-        final LinearLayout box;
-
-        FrameWrap(View child, int pad) {
-            box = new LinearLayout(MainActivity.this);
-            box.setPadding(pad, dp(8), pad, 0);
-            box.addView(child, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        }
-    }
-
-    private final class LessonAdapter extends RecyclerView.Adapter<LessonAdapter.Holder> {
-
-        final class Holder extends RecyclerView.ViewHolder {
-            final TextView num, time, name, room, handle;
-
-            Holder(View v) {
-                super(v);
-                num = v.findViewById(R.id.num);
-                time = v.findViewById(R.id.time);
-                name = v.findViewById(R.id.name);
-                room = v.findViewById(R.id.room);
-                handle = v.findViewById(R.id.handle);
-            }
-        }
-
-        @Override
-        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
-            View v = LayoutInflater.from(parent.getContext())
-                    .inflate(R.layout.item_lesson, parent, false);
-            Holder h = new Holder(v);
-            h.handle.setOnTouchListener((view, e) -> {
-                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) touchHelper.startDrag(h);
-                return false;
-            });
-            v.setOnClickListener(view -> {
-                int p = h.getBindingAdapterPosition();
-                if (p >= 0) editDialog(p);
-            });
-            return h;
-        }
-
-        @Override
-        public void onBindViewHolder(Holder h, int i) {
-            Lesson l = items.get(i);
-            h.num.setText(String.valueOf(i + base));
-            h.time.setText(i < bells.size() ? Store.formatBell(bells.get(i)) : "нет звонка");
-            if (l.isEmpty()) {
-                h.name.setText("— окно");
-                h.name.setTextColor(0xFF636366);
-            } else {
-                h.name.setText(l.name);
-                h.name.setTextColor(0xFFFFFFFF);
-            }
-            h.room.setText(l.room.isEmpty() ? "" : "каб. " + l.room);
-        }
-
-        @Override
-        public int getItemCount() {
-            return items.size();
-        }
     }
 }
