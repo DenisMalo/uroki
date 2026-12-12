@@ -370,12 +370,18 @@ public final class WidgetRenderer {
         float uu = u * sc;
         float need = left(cv, false, c, pad, 0, leftW, uu, m, look, wide, pal, tf, a.left);
         float availH = a.height() - 2 * 8 * u;
-        if (need > availH) uu *= availH / need;
+        if (need > availH) {
+            uu *= availH / need;                       // не влезает по высоте — уменьшаем
+        } else if (need > 0) {
+            // остаётся место (высокий виджет) — увеличиваем, чтобы заполнить высоту, но не больше 1.6×
+            float grow = Math.min(1.6f, availH * 0.9f / need);
+            if (grow > 1f) uu *= grow;
+        }
         need = left(cv, false, c, pad, 0, leftW, uu, m, look, wide, pal, tf, a.left);
         float top = a.top + (a.height() - need) / 2f;
         left(cv, true, c, a.left + pad, top, leftW, uu, m, look, wide, pal, tf, a.left);
 
-        if (list) drawList(c, cv, a, u, sc, m, look, pal, tf);
+        if (list) drawList(c, cv, a, u, Math.min(1.5f, uu / u), m, look, pal, tf);
     }
 
     private static TextPaint paint(Typeface tf, float size, int color) {
@@ -429,6 +435,8 @@ public final class WidgetRenderer {
         TextPaint tt = paint(tf[1], (wide ? 24 : 20) * u, pal.title);
         String title = m.title;
         if (tt.measureText(title) > w && !m.titleShort.isEmpty()) title = m.titleShort;
+        float tw0 = tt.measureText(title);
+        if (tw0 > w) tt.setTextSize(Math.max(tt.getTextSize() * 0.7f, tt.getTextSize() * w / tw0));
         y += tt.getTextSize();
         if (draw) cv.drawText(TextUtils.ellipsize(title, tt, w, TextUtils.TruncateAt.END).toString(), x, y - tt.descent() * 0.4f, tt);
         y += tt.descent() * 0.6f;
@@ -528,6 +536,15 @@ public final class WidgetRenderer {
         float availH = a.height() - 2 * 10 * u;
         float size = Math.min(13 * u * sc, availH / (n * 1.3f));
         size = Math.max(size, 7 * u);
+        // самая длинная строка не должна обрезаться: сжимаем шрифт, но не меньше 78%
+        float widest = 0;
+        TextPaint mp = paint(tf[0], size, 0);
+        TextPaint mr = paint(tf[0], size * 0.85f, 0);
+        for (Row r : m.rows) {
+            String room = look.showRoom && !r.room.isEmpty() ? " (" + r.room + ")" : "";
+            widest = Math.max(widest, mp.measureText(r.num + "." + r.name) + mr.measureText(room));
+        }
+        if (widest > w) size *= Math.max(0.78f, w / widest);
         float lineH = size * 1.3f;
         float y = a.top + (a.height() - lineH * n) / 2f + size;
 
